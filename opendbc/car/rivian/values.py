@@ -2,6 +2,7 @@ from dataclasses import dataclass, field
 from enum import StrEnum, IntFlag
 
 from opendbc.car import Bus, CarSpecs, DbcDict, PlatformConfig, Platforms, structs, uds
+from opendbc.car.lateral import AngleSteeringLimitsVM
 from opendbc.car.docs_definitions import CarHarness, CarDocs, CarParts
 from opendbc.car.fw_query_definitions import FwQueryConfig, Request, StdQueries, p16
 from opendbc.car.vin import Vin
@@ -40,10 +41,16 @@ class RivianPlatformConfig(PlatformConfig):
 
 class RivianFlags(IntFlag):
   GEN2 = 1
+  ANGLE_HARNESS = 2  # xnor extreme angle harness: steers on the EPAS external angle control (EAC) channel
 
 
 class RivianSafetyFlags(IntFlag):
   LONG_CONTROL = 1
+  ANGLE_CONTROL = 2
+
+
+R1S_WHEELBASE = 3.08
+R1T_WHEELBASE = 3.45
 
 
 class CAR(Platforms):
@@ -63,6 +70,17 @@ class CAR(Platforms):
     lines={ModelLine.R1T, ModelLine.R1S},
     years={ModelYear.N_2022, ModelYear.P_2023, ModelYear.R_2024, ModelYear.S_2025},
   )
+
+
+def set_model_line_specs(CP: structs.CarParams) -> None:
+  # The platform spec uses the R1S wheelbase. Angle control converts curvature to a wheel angle with the vehicle model,
+  # so the R1T needs its own geometry. Only done with the angle harness, torque-only behavior is left untouched.
+  # CP.carVin is assigned after get_params(), so this runs from CarInterface.__init__.
+  if not (CP.flags & RivianFlags.ANGLE_HARNESS):
+    return
+  if CP.carVin[3:4] == ModelLine.R1T and CP.wheelbase < R1T_WHEELBASE:
+    CP.centerToFront *= R1T_WHEELBASE / CP.wheelbase
+    CP.wheelbase = R1T_WHEELBASE
 
 
 def match_fw_to_car_fuzzy(live_fw_versions, vin, offline_fw_versions) -> set[str]:
@@ -136,6 +154,12 @@ class CarControllerParams:
   STEER_DRIVER_ALLOWANCE = 100  # allowed driver torque before start limiting
   STEER_DRIVER_MULTIPLIER = 2  # weight driver torque
   STEER_DRIVER_FACTOR = 100
+
+  # Angle control (angle harness). Panda checks the same limits with a fixed R1S vehicle model.
+  ANGLE_LIMITS = AngleSteeringLimitsVM(
+    500,  # deg, STEER_ANGLE_MAX
+    MAX_ANGLE_RATE=2.5,  # deg/frame, prevents EPAS faults and keeps low speed comfortable
+  )
 
   ACCEL_MIN = -3.5  # m/s^2
   ACCEL_MAX = 2.0  # m/s^2

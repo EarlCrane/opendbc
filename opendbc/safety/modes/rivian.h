@@ -80,6 +80,13 @@ static void rivian_rx_hook(const CANPacket_t *msg) {
     update_sample(&safety.torque_driver, torque_driver_new);
   }
 
+  // Measured steering angle from EPAS (EPAS_AdasStatus), only checked with the angle harness
+  // EPAS_InternalSas: 47|14@0+ (0.1,-819.2) deg, stored as 1/10 deg to match the steering request
+  if (safety_setup.rivian_angle_control && msg_matches(msg, 0x390U, 0U)) {
+    const int angle_meas_new = from_offset(GET_BYTES_BE(msg, 5, 2) >> 2, 8192);
+    update_sample(&safety.angle_meas, angle_meas_new);
+  }
+
   // Brake pressed
   if (msg_matches(msg, 0x38fU, 0U)) {
     safety.brake_pressed = GET_BIT(msg, 23U);
@@ -109,6 +116,41 @@ static bool rivian_tx_hook(const CANPacket_t *msg) {
     .type = TorqueDriverLimited,
   };
 
+  // With the angle harness torque is only the cooperative override channel. The EPAS latches a fault when the ACM_lkaActToi
+  // request stays high at large angles, so the request bit is allowed to drop for 2 frames every ~0.9s
+  const TorqueSteeringLimits RIVIAN_ANGLE_HARNESS_TORQUE_LIMITS = {
+    .max_torque = 350,
+    .dynamic_max_torque = true,
+    .max_torque_lookup = {
+      {9.f, 17.f, 17.f},
+      {350.0f, 250.0f, 250.0f},
+    },
+    .max_rate_up = 3,
+    .max_rate_down = 5,
+    .max_rt_delta = 125,
+    .driver_torque_multiplier = 2,
+    .driver_torque_allowance = 100,
+    .type = TorqueDriverLimited,
+
+    .min_valid_request_frames = 89,
+    .max_invalid_request_frames = 2,
+    .min_valid_request_rt_interval = 810000,  // 810ms, a ~10% buffer on cutting every 90 frames
+    .has_steer_req_tolerance = true,
+  };
+
+  const AngleSteeringLimits RIVIAN_ANGLE_STEERING_LIMITS = {
+    .max_angle = 5000,  // 500 deg, EPAS faults above this
+    .angle_deg_to_can = 10.f,
+    .frequency = 100U,
+  };
+
+  // matches the fixed R1S vehicle model used by the car controller
+  const AngleSteeringParams RIVIAN_ANGLE_STEERING_PARAMS = {
+    .slip_factor = -0.0005445721769331887f,  // calc_slip_factor(VM)
+    .steer_ratio = 15.2f,
+    .wheelbase = 3.08f,
+  };
+
   const LongitudinalLimits RIVIAN_LONG_LIMITS = {
     .max_accel = 200,
     .min_accel = -350,
@@ -117,12 +159,25 @@ static bool rivian_tx_hook(const CANPacket_t *msg) {
 
   bool tx = true;
 
-  // Steering control
+  // Angle steering control: ACM_SteeringControl
+  if (msg_matches(msg, 0x110U, 0U)) {
+    // ACM_SteeringAngleRequest: 23|15@0+ (0.1,-1638.4) deg
+    const int desired_angle = from_offset(GET_BYTES_BE(msg, 2, 2) >> 1U, 16384);
+    // ACM_EacEnabled: 13|2@0+, only the low bit is used
+    const bool steer_control_enabled = GET_BIT(msg, 12U);
+
+    if (steer_angle_cmd_checks_vm(desired_angle, steer_control_enabled, RIVIAN_ANGLE_STEERING_LIMITS, RIVIAN_ANGLE_STEERING_PARAMS)) {
+      tx = false;
+    }
+  }
+
+  // Torque steering control (cooperative override with the angle harness)
   if (msg_matches(msg, 0x120U, 0U)) {
     int desired_torque = from_offset(GET_BYTES_BE(msg, 2, 2) >> 5U, 1024);
     bool steer_req = GET_BIT(msg, 28U);
 
-    if (steer_torque_cmd_checks(desired_torque, steer_req, RIVIAN_STEERING_LIMITS)) {
+    const TorqueSteeringLimits torque_limits = safety_setup.rivian_angle_control ? RIVIAN_ANGLE_HARNESS_TORQUE_LIMITS : RIVIAN_STEERING_LIMITS;
+    if (steer_torque_cmd_checks(desired_torque, steer_req, torque_limits)) {
       tx = false;
     }
   }
@@ -147,9 +202,24 @@ static safety_config rivian_init(uint16_t param) {
     {0x321, 2, 7, .check_relay = true},
     {0x162, 2, 8, .check_relay = true},
   };
+  // Angle harness: 0x100 = ACM_Status (enables EAC on the EPAS), 0x110 = ACM_SteeringControl
+  static const CanMsg RIVIAN_ANGLE_TX_MSGS[] = {
+    {0x100, 0, 8, .check_relay = true},
+    {0x110, 0, 8, .check_relay = true},
+    {0x120, 0, 8, .check_relay = true},
+    {0x321, 2, 7, .check_relay = true},
+    {0x162, 2, 8, .check_relay = true},
+  };
 #ifdef ALLOW_DEBUG
   // 0x160 = ACM_longitudinalRequest
   static const CanMsg RIVIAN_LONG_TX_MSGS[] = {
+    {0x120, 0, 8, .check_relay = true},
+    {0x321, 2, 7, .check_relay = true},
+    {0x160, 0, 5, .check_relay = true},
+  };
+  static const CanMsg RIVIAN_ANGLE_LONG_TX_MSGS[] = {
+    {0x100, 0, 8, .check_relay = true},
+    {0x110, 0, 8, .check_relay = true},
     {0x120, 0, 8, .check_relay = true},
     {0x321, 2, 7, .check_relay = true},
     {0x160, 0, 5, .check_relay = true},
@@ -164,13 +234,27 @@ static safety_config rivian_init(uint16_t param) {
     {.msg = {{0x100, 2, 8, 100U, .max_counter = 14U, .ignore_quality_flag = true}, { 0 }, { 0 }}},  // ACM_Status (cruise state)
   };
 
-  safety_config ret = BUILD_SAFETY_CFG(rivian_rx_checks, RIVIAN_TX_MSGS);
+  // EPAS_AdasStatus (measured angle), checksum and counter are not checked
+  static const RxCheck rivian_angle_rx_checks[] = {
+    {.msg = {{0x208, 0, 8, 50U, .max_counter = 14U}, { 0 }, { 0 }}},   // ESP_Status (speed)
+    {.msg = {{0x150, 0, 7, 50U, .max_counter = 14U}, { 0 }, { 0 }}},   // VDM_PropStatus (gas pedal & 2nd speed)
+    {.msg = {{0x38f, 0, 6, 50U, .max_counter = 14U}, { 0 }, { 0 }}},   // iBESP2 (brakes)
+    {.msg = {{0x380, 0, 5, 100U, .max_counter = 14U, .ignore_quality_flag = true}, { 0 }, { 0 }}},  // EPAS_SystemStatus (driver torque)
+    {.msg = {{0x390, 0, 7, 100U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}},  // EPAS_AdasStatus (angle)
+    {.msg = {{0x100, 2, 8, 100U, .max_counter = 14U, .ignore_quality_flag = true}, { 0 }, { 0 }}},  // ACM_Status (cruise state)
+  };
 
-  SAFETY_UNUSED(param);
+  const uint16_t FLAG_RIVIAN_ANGLE_CONTROL = 2U;
+  safety_setup.rivian_angle_control = GET_FLAG(param, FLAG_RIVIAN_ANGLE_CONTROL);
+
+  safety_config ret = safety_setup.rivian_angle_control ? BUILD_SAFETY_CFG(rivian_angle_rx_checks, RIVIAN_ANGLE_TX_MSGS)
+                                           : BUILD_SAFETY_CFG(rivian_rx_checks, RIVIAN_TX_MSGS);
+
   #ifdef ALLOW_DEBUG
     const uint16_t FLAG_RIVIAN_LONG_CONTROL = 1U;
     if (GET_FLAG(param, FLAG_RIVIAN_LONG_CONTROL)) {
-      ret = BUILD_SAFETY_CFG(rivian_rx_checks, RIVIAN_LONG_TX_MSGS);
+      ret = safety_setup.rivian_angle_control ? BUILD_SAFETY_CFG(rivian_angle_rx_checks, RIVIAN_ANGLE_LONG_TX_MSGS)
+                                              : BUILD_SAFETY_CFG(rivian_rx_checks, RIVIAN_LONG_TX_MSGS);
     }
   #endif
 

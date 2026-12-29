@@ -16,6 +16,9 @@ class CarState(CarStateBase):
     self.acm_lka_hba_cmd: dict | None = None
     self.sccm_wheel_touch: dict | None = None
     self.vdm_adas_status: list[dict] | None = None
+    self.hands_on_level = 0
+    self.eac_status = 0
+    self.eac_error_code = 0
 
   def update(self, can_parsers) -> structs.CarState:
     cp = can_parsers[Bus.pt]
@@ -43,6 +46,16 @@ class CarState(CarStateBase):
     ret.steeringPressed = self.update_steering_pressed(abs(ret.steeringTorque) > 1.0, 5)
 
     ret.steerFaultTemporary = cp.vl["EPAS_AdasStatus"]["EPAS_EacErrorCode"] != 0 or cp.vl["EPAS_SystemStatus"]["H_CAN_EPSS_ToiFlt"] != 0
+
+    self.eac_status = int(cp.vl["EPAS_AdasStatus"]["EPAS_EacStatus"])
+    self.eac_error_code = int(cp.vl["EPAS_AdasStatus"]["EPAS_EacErrorCode"])
+    self.hands_on_level = int(cp.vl["EPAS_SystemStatus"]["EPAS_HandsOnLevel"])
+    if self.CP.flags & RivianFlags.ANGLE_HARNESS:
+      ret.steerFaultPermanent = self.eac_status == 4  # EAC fault
+      # the stock ACM reports EAC errors while angle control is inactive, only fault when EAC is active
+      ret.steerFaultTemporary = (self.eac_status == 2 and self.eac_error_code != 0) or cp.vl["EPAS_SystemStatus"]["H_CAN_EPSS_ToiFlt"] != 0
+      # EPAS reports a dedicated error when the driver overrides the angle steering request
+      ret.steeringDisengage = self.eac_status == 2 and self.eac_error_code == 12  # EPAS_Hands_On_Detn_Err
 
     # Cruise state
     ret.cruiseState.enabled = cp_cam.vl["ACM_Status"]["ACM_FeatureStatus"] == 1
