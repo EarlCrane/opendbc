@@ -211,11 +211,12 @@ static safety_config rivian_init(uint16_t param) {
     {0x162, 2, 8, .check_relay = true},
   };
 #ifdef ALLOW_DEBUG
-  // 0x160 = ACM_longitudinalRequest
+  // 0x160 = ACM_longitudinalRequest, 0x162 = VDM_AdasSts (cancel stock ACC)
   static const CanMsg RIVIAN_LONG_TX_MSGS[] = {
     {0x120, 0, 8, .check_relay = true},
     {0x321, 2, 7, .check_relay = true},
     {0x160, 0, 5, .check_relay = true},
+    {0x162, 2, 8, .check_relay = true},
   };
   static const CanMsg RIVIAN_ANGLE_LONG_TX_MSGS[] = {
     {0x100, 0, 8, .check_relay = true},
@@ -223,6 +224,7 @@ static safety_config rivian_init(uint16_t param) {
     {0x120, 0, 8, .check_relay = true},
     {0x321, 2, 7, .check_relay = true},
     {0x160, 0, 5, .check_relay = true},
+    {0x162, 2, 8, .check_relay = true},
   };
 #endif
 
