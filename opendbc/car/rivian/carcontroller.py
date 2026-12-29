@@ -16,6 +16,7 @@ class CarController(CarControllerBase):
     self.packer = CANPacker(dbc_names[Bus.pt])
 
     self.cancel_frames = 0
+    self.long_cmd_counter = 0
 
     # set by card: False while selfdrived has a NO_ENTRY event (openpilot would refuse to engage)
     self.openpilot_engageable = True
@@ -72,7 +73,11 @@ class CarController(CarControllerBase):
     # Longitudinal control
     if self.CP.openpilotLongitudinalControl:
       accel = float(np.clip(actuators.accel, CarControllerParams.ACCEL_MIN, CarControllerParams.ACCEL_MAX))
-      can_sends.append(create_longitudinal(self.packer, self.frame, accel, CC.enabled))
+      # a rejected frame never reached the bus, resend its counter if nothing newer went out
+      resend = CS.long_cmd_rejected_updated and CS.long_cmd_rejected_counter == self.long_cmd_counter % 15
+      if not resend:
+        self.long_cmd_counter += 1
+      can_sends.append(create_longitudinal(self.packer, self.long_cmd_counter, accel, CC.enabled))
 
     # If openpilot would refuse to engage (NO_ENTRY), hide the driver's ACC engage request from the ACM so it never
     # enters ACC. Once the ACM is in ACC with nothing accepting its long request, it latches a fault that only clears
