@@ -3,7 +3,9 @@ from opendbc.can import CANPacker
 from opendbc.car import Bus
 from opendbc.car.lateral import apply_driver_steer_torque_limits
 from opendbc.car.interfaces import CarControllerBase
-from opendbc.car.rivian.riviancan import create_lka_steering, create_longitudinal, create_wheel_touch, create_adas_status
+from opendbc.car.rivian.ext_controller import ExternalController
+from opendbc.car.rivian.riviancan import create_angle_steering, create_lka_steering, create_longitudinal, create_wheel_touch, \
+                                         create_adas_status, create_acm_status
 from opendbc.car.rivian.values import CarControllerParams, RivianFlags
 
 
@@ -15,6 +17,10 @@ class CarController(CarControllerBase):
 
     self.cancel_frames = 0
 
+    # xnor extreme angle harness: cooperative angle/torque steering
+    self.angle_harness = bool(CP.flags & RivianFlags.ANGLE_HARNESS)
+    self.erc = ExternalController() if self.angle_harness else None
+
   def update(self, CC, CS, now_nanos):
     actuators = CC.actuators
     can_sends = []
@@ -22,17 +28,32 @@ class CarController(CarControllerBase):
     apply_torque = 0
     steer_max = round(float(np.interp(CS.out.vEgoRaw, CarControllerParams.STEER_MAX_LOOKUP[0],
                                       CarControllerParams.STEER_MAX_LOOKUP[1])))
-    if CC.latActive:
-      new_torque = int(round(CC.actuators.torque * steer_max))
-      apply_torque = apply_driver_steer_torque_limits(new_torque, self.apply_torque_last,
-                                                      CS.out.steeringTorque, CarControllerParams, steer_max)
 
-    # send steering command
+    if self.erc is not None:
+      self.erc.update(CS, CC.latActive, actuators)
+      apply_torque = self.erc.apply_torque_last
+
+      # steering command, torque is 0 and toi_act_cmd low during a blip
+      can_sends.append(create_lka_steering(self.packer, self.frame, CS.acm_lka_hba_cmd, apply_torque, CC.enabled, self.erc.toi_act_cmd))
+
+      # the angle request on the EPAS external angle control channel, and the ACM feature status that enables it
+      can_sends.append(create_angle_steering(self.packer, self.frame, self.erc.apply_angle_last, self.erc.angle_active))
+      feature_status = (1 if self.erc.torque_active else 2) if CC.latActive else 0
+      can_sends.append(create_acm_status(self.packer, self.frame, feature_status))
+    else:
+      if CC.latActive:
+        new_torque = int(round(CC.actuators.torque * steer_max))
+        apply_torque = apply_driver_steer_torque_limits(new_torque, self.apply_torque_last,
+                                                        CS.out.steeringTorque, CarControllerParams, steer_max)
+
+      # send steering command
+      can_sends.append(create_lka_steering(self.packer, self.frame, CS.acm_lka_hba_cmd, apply_torque, CC.enabled, CC.latActive))
+
     self.apply_torque_last = apply_torque
-    can_sends.append(create_lka_steering(self.packer, self.frame, CS.acm_lka_hba_cmd, apply_torque, CC.enabled, CC.latActive))
 
     if self.frame % 5 == 0 and not (self.CP.flags & RivianFlags.GEN2):
-      can_sends.append(create_wheel_touch(self.packer, CS.sccm_wheel_touch, CC.enabled))
+      # stock path keeps spoofing hands-on while engaged, the angle harness only while lateral is active
+      can_sends.append(create_wheel_touch(self.packer, CS.sccm_wheel_touch, CC.latActive if self.angle_harness else CC.enabled))
 
     # Longitudinal control
     if self.CP.openpilotLongitudinalControl:
@@ -54,6 +75,8 @@ class CarController(CarControllerBase):
     new_actuators = actuators.as_builder()
     new_actuators.torque = apply_torque / steer_max
     new_actuators.torqueOutputCan = apply_torque
+    if self.erc is not None:
+      new_actuators.steeringAngleDeg = self.erc.apply_angle_last
 
     self.frame += 1
     return new_actuators, can_sends
