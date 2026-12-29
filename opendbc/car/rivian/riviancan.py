@@ -99,6 +99,9 @@ def create_adas_status(packer, vdm_adas_status, interface_status):
   )}
 
   if interface_status is not None:
+    if interface_status == 1:
+      # VDM_UserAdasRequest: 0=IDLE, 1=UP_1 (cancel), 2=UP_2, 3=DOWN_1, 4=DOWN_2. Spoof the driver cancel press
+      values["VDM_UserAdasRequest"] = 1
     values["VDM_AdasInterfaceStatus"] = interface_status
 
   return packer.make_can_msg("VDM_AdasSts", 2, values)
