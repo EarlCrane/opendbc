@@ -39,6 +39,17 @@ class TestAdasStatusSpoof(unittest.TestCase):
       self.assertEqual(out["VDM_UserAdasRequest"], req)
       self.assertEqual(out["VDM_AdasInterfaceStatus"], 1)
 
+  def test_block_engage_only_passes_idle_and_cancel(self):
+    for req in range(5):
+      out = decode(create_adas_status(self.packer, adas_status(VDM_UserAdasRequest=req), None, block_engage=True))
+      self.assertEqual(out["VDM_UserAdasRequest"], req if req in (0, 1) else 0, req)
+      out = decode(create_adas_status(self.packer, adas_status(VDM_UserAdasRequest=req), None, block_engage=False))
+      self.assertEqual(out["VDM_UserAdasRequest"], req)
+
+  def test_cancel_wins_over_block(self):
+    out = decode(create_adas_status(self.packer, adas_status(VDM_UserAdasRequest=3), 1, block_engage=True))
+    self.assertEqual(out["VDM_UserAdasRequest"], 1)
+
 
 if __name__ == "__main__":
   unittest.main()

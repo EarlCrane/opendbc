@@ -17,6 +17,9 @@ class CarController(CarControllerBase):
 
     self.cancel_frames = 0
 
+    # set by card: False while selfdrived has a NO_ENTRY event (openpilot would refuse to engage)
+    self.openpilot_engageable = True
+
     # xnor extreme angle harness: cooperative angle/torque steering
     self.angle_harness = bool(CP.flags & RivianFlags.ANGLE_HARNESS)
     self.erc = ExternalController() if self.angle_harness else None
@@ -71,8 +74,13 @@ class CarController(CarControllerBase):
       accel = float(np.clip(actuators.accel, CarControllerParams.ACCEL_MIN, CarControllerParams.ACCEL_MAX))
       can_sends.append(create_longitudinal(self.packer, self.frame, accel, CC.enabled))
 
+    # If openpilot would refuse to engage (NO_ENTRY), hide the driver's ACC engage request from the ACM so it never
+    # enters ACC. Once the ACM is in ACC with nothing accepting its long request, it latches a fault that only clears
+    # when the car sleeps, a spoofed cancel is not enough to prevent it. Cancel requests still pass through.
+    block_engage = self.CP.openpilotLongitudinalControl and not self.openpilot_engageable and not CS.out.cruiseState.enabled
+
     for msg in CS.vdm_adas_status:
-      can_sends.append(create_adas_status(self.packer, msg, interface_status))
+      can_sends.append(create_adas_status(self.packer, msg, interface_status, block_engage))
 
     new_actuators = actuators.as_builder()
     new_actuators.torque = apply_torque / steer_max
