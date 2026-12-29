@@ -50,6 +50,12 @@ class TestAdasStatusSpoof(unittest.TestCase):
       out = decode(create_adas_status(self.packer, adas_status(VDM_UserAdasRequest=req), None, block_engage=False))
       self.assertEqual(out["VDM_UserAdasRequest"], req)
 
+  def test_driver_override_sets_mode_status(self):
+    out = decode(create_adas_status(self.packer, adas_status(VDM_AdasDriverModeStatus=2), None, driver_override=0))
+    self.assertEqual(out["VDM_AdasDriverModeStatus"], 0)
+    out = decode(create_adas_status(self.packer, adas_status(VDM_AdasDriverModeStatus=2), None))
+    self.assertEqual(out["VDM_AdasDriverModeStatus"], 2)
+
   def test_cancel_wins_over_block(self):
     out = decode(create_adas_status(self.packer, adas_status(VDM_UserAdasRequest=3), 1, block_engage=True))
     self.assertEqual(out["VDM_UserAdasRequest"], 1)
@@ -74,11 +80,12 @@ def long_controller():
   return CarInterface(CP).CC
 
 
-def long_counter_sent(cc, rejected=None):
+def long_msg(cc, rejected=None, enabled=True, acm_cruise=True, accel=0.0):
   CC = structs.CarControl()
-  CC.enabled = CC.latActive = True
+  CC.enabled = CC.latActive = enabled
+  CC.actuators.accel = accel
   out = structs.CarState()
-  out.cruiseState.enabled = True
+  out.cruiseState.enabled = acm_cruise
   cs = SimpleNamespace(out=out, vdm_adas_status=[],
                        sccm_wheel_touch={f: 0 for f in ("SCCM_WheelTouch_Counter", "SCCM_WheelTouch_HandsOn", "SCCM_WheelTouch_Calibration",
                                                          "SCCM_WheelTouch_CapacitiveValue", "SCCM_WheelTouch_ResistiveValue")},
@@ -88,13 +95,26 @@ def long_counter_sent(cc, rejected=None):
   _, sends = cc.update(CC.as_reader(), cs, 0)
   parser = CANParser(DBC, [("ACM_longitudinalRequest", float("nan"))], 0)
   parser.update([(0, [m for m in sends if m[0] == 0x160])])
-  return int(parser.vl["ACM_longitudinalRequest"]["ACM_longitudinalRequest_Counter"])
+  return parser.vl["ACM_longitudinalRequest"]
+
+
+def long_counter_sent(cc, rejected=None):
+  return int(long_msg(cc, rejected)["ACM_longitudinalRequest_Counter"])
+
+
+def long_accel_sent(cc, **kw):
+  return round(long_msg(cc, **kw)["ACM_AccelerationRequest"], 2)
 
 
 class TestRejectedFrameResend(unittest.TestCase):
   def test_counter_advances_normally(self):
     cc = long_controller()
     self.assertEqual([long_counter_sent(cc) for _ in range(4)], [1, 2, 3, 4])
+
+  def test_no_accel_before_acm_reports_cruise_enabled(self):
+    cc = long_controller()
+    self.assertEqual(long_accel_sent(cc, enabled=True, acm_cruise=False), 0.0)
+    self.assertEqual(long_accel_sent(cc, enabled=True, acm_cruise=True, accel=1.0), 1.0)
 
   def test_rejected_frame_counter_is_resent(self):
     cc = long_controller()
