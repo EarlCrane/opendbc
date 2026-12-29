@@ -380,6 +380,7 @@ typedef struct {
   bool subaru_pg_reversed_driver_torque;
 
   bool tesla_longitudinal;
+  bool rivian_angle_control;
 
   bool toyota_secoc;
   bool toyota_alt_brake;
